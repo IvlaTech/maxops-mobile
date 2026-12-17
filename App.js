@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { StyleSheet, View, Text, TouchableOpacity, Alert, ActivityIndicator, ScrollView, TextInput, Image, Switch, Modal } from 'react-native';
+import { StyleSheet, View, Text, TouchableOpacity, Alert, ActivityIndicator, ScrollView, TextInput, Image, Switch, Modal, KeyboardAvoidingView, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
+import api from './api';
 
-const DEFAULT_API_URL = 'http://192.168.1.100:8000/api/v1';
+const DEFAULT_API_URL = 'http://192.168.0.102:8000/api/v1';
 const DEFAULT_ADMIN_PASSWORD = 'admin';
 const KEY_USERS = '@max_users';
 const KEY_TENANTS = '@max_tenants';
@@ -27,6 +28,7 @@ async function initializeApp() {
   }
 }
 
+// ---------- локальный режим (без сервера) ----------
 const local = {
   login: async (u, p) => { const users = await storageGet(KEY_USERS, []); const user = users.find(x => x.username === u && x.password === p); if (!user) throw new Error('Неверный логин или пароль'); return user; },
   getUsers: () => storageGet(KEY_USERS, []),
@@ -42,6 +44,24 @@ const local = {
   createRequest: async (d) => { const r = await storageGet(KEY_REQUESTS, []); const nr = { id: generateId(), tenantId: d.tenantId, categoryId: d.categoryId, comment: d.comment || '', status: 'new', assignedTo: null, assignedToName: null, photoReport: null, photos: [], createdAt: new Date().toISOString(), completedAt: null }; r.unshift(nr); await storageSet(KEY_REQUESTS, r); return nr; },
   assignRequest: async (id, uid, uname) => { const r = await storageGet(KEY_REQUESTS, []); await storageSet(KEY_REQUESTS, r.map(x => x.id === id ? { ...x, status: 'in_progress', assignedTo: uid, assignedToName: uname } : x)); },
   completeRequest: async (id, photos, comment) => { const r = await storageGet(KEY_REQUESTS, []); await storageSet(KEY_REQUESTS, r.map(x => x.id === id ? { ...x, status: 'done', completedAt: new Date().toISOString(), photoReport: comment || '', photos: photos || [] } : x)); },
+};
+
+// ---------- режим API (настоящий сервер) ----------
+const apiStore = {
+  login: (u, p) => api.login(u, p),
+  getUsers: async () => [],
+  getTenants: () => api.getTenants(),
+  getCategories: () => api.getCategories(),
+  getRequests: async () => (await api.getRequests({ limit: 100 })).items.map(api.toUiRequest),
+  createUser: async () => api.usersUnsupported(),
+  deleteUser: async () => api.usersUnsupported(),
+  createTenant: (d) => api.createTenant(d.name, d.floor),
+  deleteTenant: (id) => api.setTenantActive(id, false),
+  createCategory: (name) => api.createCategory(name),
+  deleteCategory: (id) => api.setCategoryActive(id, false),
+  createRequest: (d) => api.createRequest(d),
+  assignRequest: (id) => api.assignRequest(id),
+  completeRequest: (id, photos, comment) => api.completeRequest(id, (photos || []).map((uri, i) => ({ uri, name: 'photo' + (i + 1) + '.jpg', type: 'image/jpeg' })), comment),
 };
 
 export default function App() {
@@ -68,47 +88,106 @@ export default function App() {
   const [photoReportComment, setPhotoReportComment] = useState('');
   const [selectedPhotos, setSelectedPhotos] = useState([]);
   const [viewRequest, setViewRequest] = useState(null);
+  const [detailPhotos, setDetailPhotos] = useState([]);
+  const [detailPhotosLoading, setDetailPhotosLoading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [tempApiUrl, setTempApiUrl] = useState(DEFAULT_API_URL);
+  const [pendingCrid, setPendingCrid] = useState(null);
+
+  const store = mode === 'api' ? apiStore : local;
 
   useEffect(() => { init(); }, []);
 
+  async function refreshDataWith(m) {
+    const s = m === 'api' ? apiStore : local;
+    const [t, c, r, u] = await Promise.all([s.getTenants(), s.getCategories(), s.getRequests(), s.getUsers()]);
+    setTenants(t); setCategories(c); setRequests(r); setUsers(u);
+  }
+  async function refreshData() { await refreshDataWith(mode); }
+
   async function init() {
     await initializeApp();
-    setApiUrl(await storageGet(KEY_API_URL, DEFAULT_API_URL));
-    setMode(await storageGet(KEY_MODE, 'local'));
-    const savedUser = await storageGet(KEY_CURRENT_USER, null);
-    if (savedUser) { setCurrentUser(savedUser); await refreshData(); setScreen('home'); }
+    const savedUrl = await storageGet(KEY_API_URL, DEFAULT_API_URL);
+    setApiUrl(savedUrl); setTempApiUrl(savedUrl);
+    const m = await storageGet(KEY_MODE, 'local');
+    setMode(m);
+    if (m === 'api') {
+      await api.configure(savedUrl);
+      const sess = await api.loadSavedSession();
+      if (sess.hasSession) {
+        try {
+          const u = await api.me();
+          setCurrentUser(u); await refreshDataWith('api'); setScreen('home');
+        } catch (e) { await api.clearSession(); }
+      }
+    } else {
+      const savedUser = await storageGet(KEY_CURRENT_USER, null);
+      if (savedUser) { setCurrentUser(savedUser); await refreshDataWith('local'); setScreen('home'); }
+    }
     setLoading(false);
   }
 
-  async function refreshData() {
-    const [t, c, r, u] = await Promise.all([local.getTenants(), local.getCategories(), local.getRequests(), local.getUsers()]);
-    setTenants(t); setCategories(c); setRequests(r); setUsers(u);
+  function forceLogin(msg) {
+    setCurrentUser(null); setScreen('login');
+    if (msg) Alert.alert('Сессия', msg);
+  }
+  function handleApiFail(e) {
+    if (e && e.code === 'SESSION_EXPIRED') { forceLogin('Сессия истекла — войдите снова'); return; }
+    Alert.alert('Ошибка', (e && e.message) || 'Неизвестная ошибка');
   }
 
   async function handleLogin() {
     if (!loginForm.username || !loginForm.password) { Alert.alert('Ошибка', 'Введите логин и пароль'); return; }
     setIsLoggingIn(true);
     try {
-      const user = await local.login(loginForm.username, loginForm.password);
-      setCurrentUser(user); await storageSet(KEY_CURRENT_USER, user); await refreshData(); setScreen('home');
-    } catch (e) { Alert.alert('Ошибка входа', e.message); } finally { setIsLoggingIn(false); }
+      const user = await store.login(loginForm.username, loginForm.password);
+      setCurrentUser(user);
+      if (mode === 'local') await storageSet(KEY_CURRENT_USER, user);
+      await refreshData(); setScreen('home');
+    } catch (e) { handleApiFail(e); } finally { setIsLoggingIn(false); }
   }
 
-  async function handleLogout() { await AsyncStorage.removeItem(KEY_CURRENT_USER); setCurrentUser(null); setLoginForm({ username: '', password: '' }); setScreen('login'); }
+  async function handleLogout() {
+    if (mode === 'api') await api.logout();
+    await AsyncStorage.removeItem(KEY_CURRENT_USER);
+    setCurrentUser(null); setLoginForm({ username: '', password: '' }); setScreen('login');
+  }
 
   function openSettings() { setTempApiUrl(apiUrl); setSettingsOpen(true); }
   async function saveSettings() {
-    let n = tempApiUrl.trim().replace(/\/$/, ''); if (n && !n.endsWith('/api/v1')) n += '/api/v1';
-    await storageSet(KEY_API_URL, n); setApiUrl(n); setSettingsOpen(false); Alert.alert('Сохранено', 'Настройки API обновлены');
+    let n = tempApiUrl.trim().replace(/\/+$/, ''); if (n && !n.endsWith('/api/v1')) n += '/api/v1';
+    await storageSet(KEY_API_URL, n); setApiUrl(n);
+    if (mode === 'api') await api.configure(n);
+    setSettingsOpen(false); Alert.alert('Сохранено', 'Настройки API обновлены');
   }
-  async function toggleMode() { const m = mode === 'local' ? 'api' : 'local'; await storageSet(KEY_MODE, m); setMode(m); }
+  async function toggleMode() {
+    const m = mode === 'local' ? 'api' : 'local';
+    await storageSet(KEY_MODE, m); setMode(m);
+    if (m === 'api') {
+      await api.configure(apiUrl);
+      const sess = await api.loadSavedSession();
+      if (sess.hasSession) {
+        try {
+          const u = await api.me();
+          setCurrentUser(u); await refreshDataWith('api'); setScreen('home');
+          Alert.alert('Режим API', 'Подключено к серверу ' + apiUrl);
+          return;
+        } catch (e) { await api.clearSession(); }
+      }
+      setCurrentUser(null); setScreen('login');
+      Alert.alert('Режим API', 'Войдите логином и паролем с сервера (файл credentials.txt на ноутбуке)');
+    } else {
+      try { await api.logout(); } catch (e) { /* ignore */ }
+      const savedUser = await storageGet(KEY_CURRENT_USER, null);
+      setCurrentUser(savedUser);
+      if (savedUser) { await refreshDataWith('local'); setScreen('home'); } else setScreen('login');
+    }
+  }
 
   function openCreateRequest() {
     if (currentUser?.role === 'tenant') { const t = tenants.find(x => x.id === currentUser.tenantId); setSelectedTenant(t || null); }
     else { setSelectedTenant(null); }
-    setSelectedCategory(null); setComment(''); setScreen('create_request');
+    setSelectedCategory(null); setComment(''); setPendingCrid(null); setScreen('create_request');
   }
 
   async function handleCreateUser() {
@@ -117,44 +196,80 @@ export default function App() {
     try { await local.createUser(newUser); Alert.alert('Успех', `Пользователь "${newUser.username}" создан`); setNewUser({ username: '', password: '', displayName: '', role: 'tenant', tenantId: '' }); await refreshData(); } catch (e) { Alert.alert('Ошибка', e.message); }
   }
   async function handleDeleteUser(id) { Alert.alert('Удалить?', 'Нельзя отменить', [{ text: 'Отмена', style: 'cancel' }, { text: 'Удалить', style: 'destructive', onPress: async () => { await local.deleteUser(id); await refreshData(); } }]); }
-  async function handleCreateTenant() { if (!newTenant.name || !newTenant.floor) { Alert.alert('Ошибка', 'Заполните поля'); return; } await local.createTenant(newTenant); Alert.alert('Успех', 'Магазин добавлен'); setNewTenant({ name: '', floor: '' }); await refreshData(); }
-  async function handleDeleteTenant(id) { Alert.alert('Удалить магазин?', [{ text: 'Отмена', style: 'cancel' }, { text: 'Удалить', style: 'destructive', onPress: async () => { await local.deleteTenant(id); await refreshData(); } }]); }
-  async function handleCreateCategory() { if (!newCategoryName.trim()) { Alert.alert('Ошибка', 'Введите название'); return; } await local.createCategory(newCategoryName.trim()); Alert.alert('Успех', 'Категория добавлена'); setNewCategoryName(''); await refreshData(); }
-  async function handleDeleteCategory(id) { Alert.alert('Удалить категорию?', [{ text: 'Отмена', style: 'cancel' }, { text: 'Удалить', style: 'destructive', onPress: async () => { await local.deleteCategory(id); await refreshData(); } }]); }
+  async function handleCreateTenant() {
+    if (!newTenant.name || !newTenant.floor) { Alert.alert('Ошибка', 'Заполните поля'); return; }
+    try { await store.createTenant(newTenant); Alert.alert('Успех', 'Магазин добавлен'); setNewTenant({ name: '', floor: '' }); await refreshData(); } catch (e) { handleApiFail(e); }
+  }
+  async function handleDeleteTenant(id) { Alert.alert(mode === 'api' ? 'Деактивировать магазин?' : 'Удалить магазин?', [{ text: 'Отмена', style: 'cancel' }, { text: 'Да', style: 'destructive', onPress: async () => { try { await store.deleteTenant(id); await refreshData(); } catch (e) { handleApiFail(e); } } }]); }
+  async function handleCreateCategory() {
+    if (!newCategoryName.trim()) { Alert.alert('Ошибка', 'Введите название'); return; }
+    try { await store.createCategory(newCategoryName.trim()); Alert.alert('Успех', 'Категория добавлена'); setNewCategoryName(''); await refreshData(); } catch (e) { handleApiFail(e); }
+  }
+  async function handleDeleteCategory(id) { Alert.alert(mode === 'api' ? 'Деактивировать категорию?' : 'Удалить категорию?', [{ text: 'Отмена', style: 'cancel' }, { text: 'Да', style: 'destructive', onPress: async () => { try { await store.deleteCategory(id); await refreshData(); } catch (e) { handleApiFail(e); } } }]); }
 
   async function handleSubmitRequest() {
     if (!selectedTenant || !selectedCategory) { Alert.alert('Ошибка', 'Выберите магазин и категорию'); return; }
     setIsSubmitting(true);
-    try { await local.createRequest({ tenantId: selectedTenant.id, categoryId: selectedCategory.id, comment }); Alert.alert('Успех', 'Заявка создана!'); setComment(''); await refreshData(); setScreen('home'); } catch (e) { Alert.alert('Ошибка', e.message); } finally { setIsSubmitting(false); }
+    const crid = pendingCrid || api.uuid();
+    setPendingCrid(crid);
+    try {
+      await store.createRequest({ tenantId: selectedTenant.id, categoryId: selectedCategory.id, comment, clientRequestId: crid });
+      setPendingCrid(null);
+      Alert.alert('Успех', 'Заявка создана!'); setComment(''); await refreshData(); setScreen('home');
+    } catch (e) { handleApiFail(e); } finally { setIsSubmitting(false); }
   }
-  async function handleAssignRequest(id) { try { await local.assignRequest(id, currentUser.id, currentUser.displayName); Alert.alert('Успех', 'Заявка взята в работу'); await refreshData(); } catch (e) { Alert.alert('Ошибка', e.message); } }
+  async function handleAssignRequest(id) {
+    try { await store.assignRequest(id, currentUser.id, currentUser.displayName); Alert.alert('Успех', 'Заявка взята в работу'); await refreshData(); } catch (e) { handleApiFail(e); }
+  }
   function openPhotoReport(id) { setPhotoRequestId(id); setPhotoReportComment(''); setSelectedPhotos([]); setScreen('photo_report'); }
   async function pickImage() { if (selectedPhotos.length >= 3) { Alert.alert('Лимит', 'Максимум 3 фото'); return; } const p = await ImagePicker.requestMediaLibraryPermissionsAsync(); if (!p.granted) { Alert.alert('Ошибка', 'Нужен доступ к галерее'); return; } const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ImagePicker.MediaTypeOptions.Images, allowsEditing: true, quality: 0.5 }); if (!r.canceled && r.assets[0]) setSelectedPhotos([...selectedPhotos, r.assets[0].uri]); }
   async function takePhoto() { if (selectedPhotos.length >= 3) { Alert.alert('Лимит', 'Максимум 3 фото'); return; } const p = await ImagePicker.requestCameraPermissionsAsync(); if (!p.granted) { Alert.alert('Ошибка', 'Нужен доступ к камере'); return; } const r = await ImagePicker.launchCameraAsync({ allowsEditing: true, quality: 0.5 }); if (!r.canceled && r.assets[0]) setSelectedPhotos([...selectedPhotos, r.assets[0].uri]); }
   function removePhoto(i) { setSelectedPhotos(selectedPhotos.filter((_, idx) => idx !== i)); }
-  async function handleCompleteWithReport() { if (selectedPhotos.length === 0) { Alert.alert('Ошибка', 'Добавьте хотя бы одно фото'); return; } try { await local.completeRequest(photoRequestId, selectedPhotos, photoReportComment); Alert.alert('Успех', 'Заявка завершена!'); setPhotoRequestId(null); setSelectedPhotos([]); setPhotoReportComment(''); await refreshData(); setScreen('master_requests'); } catch (e) { Alert.alert('Ошибка', e.message); } }
+  async function handleCompleteWithReport() {
+    if (selectedPhotos.length === 0) { Alert.alert('Ошибка', 'Добавьте хотя бы одно фото'); return; }
+    try {
+      await store.completeRequest(photoRequestId, selectedPhotos, photoReportComment);
+      Alert.alert('Успех', 'Заявка завершена!'); setPhotoRequestId(null); setSelectedPhotos([]); setPhotoReportComment(''); await refreshData(); setScreen('master_requests');
+    } catch (e) { handleApiFail(e); }
+  }
 
-  function openRequestDetail(req) { setViewRequest(req); setScreen('request_detail'); }
+  async function openRequestDetail(req) {
+    setViewRequest(req); setScreen('request_detail');
+    if (mode === 'api' && req.photos && req.photos.length && typeof req.photos[0] !== 'string') {
+      setDetailPhotosLoading(true); setDetailPhotos([]);
+      try {
+        const uris = [];
+        for (const p of req.photos) { uris.push(await api.fetchPhotoDataUri(p.thumbnailUrl || p.fileUrl, true)); }
+        setDetailPhotos(uris);
+      } catch (e) { handleApiFail(e); }
+      finally { setDetailPhotosLoading(false); }
+    } else {
+      setDetailPhotos(req.photos || []);
+    }
+  }
+  async function handleDeleteRequest(id) {
+    Alert.alert('Удалить заявку?', 'Нельзя отменить', [{ text: 'Отмена', style: 'cancel' }, { text: 'Удалить', style: 'destructive', onPress: async () => {
+      try { await api.deleteRequest(id); setViewRequest(null); await refreshData(); setScreen('my_requests'); } catch (e) { handleApiFail(e); }
+    } }]);
+  }
   function getTenantName(id) { const t = tenants.find(x => x.id === id); return t ? `${t.name} (${t.floor})` : 'Неизвестно'; }
   function getCategoryName(id) { const c = categories.find(x => x.id === id); return c ? c.name : 'Неизвестно'; }
   function formatDate(iso) { if (!iso) return ''; return new Date(iso).toLocaleString('ru-RU'); }
   function getRoleName(r) { return { admin: 'Администратор', tenant: 'Арендатор', master: 'Мастер', director: 'Директор' }[r] || r; }
 
-  // Шестерёнка (общая)
   const Gear = () => (
     <TouchableOpacity style={styles.gear} onPress={openSettings}>
       <Text style={styles.gearIcon}>⚙️</Text>
     </TouchableOpacity>
   );
 
-  // Модалка настроек
   const SettingsModal = () => (
     <Modal visible={settingsOpen} animationType="slide" transparent={true}>
       <View style={styles.modalOverlay}>
         <View style={styles.modalBox}>
           <Text style={styles.modalTitle}>Настройки API</Text>
           <Text style={styles.modalLabel}>Адрес сервера:</Text>
-          <TextInput style={styles.modalInput} value={tempApiUrl} onChangeText={setTempApiUrl} autoCapitalize="none" autoCorrect={false} placeholder="http://192.168.1.100:8000/api/v1" />
+          <TextInput style={styles.modalInput} value={tempApiUrl} onChangeText={setTempApiUrl} autoCapitalize="none" autoCorrect={false} placeholder="http://192.168.0.102:8000/api/v1" />
           <View style={styles.modeRow}>
             <Text style={styles.modeLabel}>Режим: {mode === 'local' ? 'Локальный (без сервера)' : 'API (сервер)'}</Text>
             <Switch value={mode === 'api'} onValueChange={toggleMode} />
@@ -171,7 +286,7 @@ export default function App() {
   // ЭКРАН ВХОДА
   if (screen === 'login') {
     return (
-      <View style={styles.container}>
+      <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
         <Gear />
         <ScrollView style={styles.container} contentContainerStyle={styles.loginContent}>
           <Text style={styles.logo}>МАКСИМУМ</Text>
@@ -179,28 +294,29 @@ export default function App() {
           <TextInput style={styles.input} placeholder="Логин" placeholderTextColor="#555" value={loginForm.username} onChangeText={(t) => setLoginForm({ ...loginForm, username: t })} autoCapitalize="none" />
           <TextInput style={styles.input} placeholder="Пароль" placeholderTextColor="#555" secureTextEntry value={loginForm.password} onChangeText={(t) => setLoginForm({ ...loginForm, password: t })} />
           <TouchableOpacity style={styles.primaryBtn} onPress={handleLogin} disabled={isLoggingIn}>{isLoggingIn ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>ВОЙТИ</Text>}</TouchableOpacity>
-          <Text style={styles.hint}>Первый вход: admin / {DEFAULT_ADMIN_PASSWORD}</Text>
+          <Text style={styles.hint}>{mode === 'local' ? `Первый вход: admin / ${DEFAULT_ADMIN_PASSWORD}` : 'Логины и пароли — в credentials.txt на сервере'}</Text>
           <Text style={styles.modeTag}>Режим: {mode === 'local' ? 'Локальный' : 'API'}</Text>
         </ScrollView>
         <SettingsModal />
-      </View>
+      </KeyboardAvoidingView>
     );
   }
 
   // ГЛАВНЫЙ
   if (screen === 'home') {
-    const canCreate = currentUser?.role === 'tenant' || currentUser?.role === 'admin' || currentUser?.role === 'director';
+    const canCreate = mode === 'api' ? currentUser?.role === 'tenant' : (currentUser?.role === 'tenant' || currentUser?.role === 'admin' || currentUser?.role === 'director');
     return (
       <View style={styles.container}>
         <Gear />
         <ScrollView style={styles.container} contentContainerStyle={styles.content}>
           <Text style={styles.welcome}>Привет, {currentUser?.displayName}!</Text>
-          <Text style={styles.role}>Роль: {getRoleName(currentUser?.role)}</Text>
+          <Text style={styles.role}>Роль: {getRoleName(currentUser?.role)}{mode === 'api' ? ' · сервер' : ' · локально'}</Text>
           {canCreate && (<TouchableOpacity style={styles.primaryBtn} onPress={openCreateRequest}><Text style={styles.primaryBtnText}>📝 Создать заявку</Text></TouchableOpacity>)}
           {currentUser?.role === 'master' && (<TouchableOpacity style={styles.primaryBtn} onPress={() => setScreen('master_requests')}><Text style={styles.primaryBtnText}>🔧 Заявки в работе</Text></TouchableOpacity>)}
           {(currentUser?.role === 'director' || currentUser?.role === 'admin') && (<TouchableOpacity style={styles.primaryBtn} onPress={() => setScreen('dashboard')}><Text style={styles.primaryBtnText}>📊 Сводка</Text></TouchableOpacity>)}
           {currentUser?.role === 'admin' && (<TouchableOpacity style={styles.secondaryBtn} onPress={() => setScreen('admin')}><Text style={styles.secondaryBtnText}>⚙️ Админ-панель</Text></TouchableOpacity>)}
           <TouchableOpacity style={styles.secondaryBtn} onPress={() => setScreen('my_requests')}><Text style={styles.secondaryBtnText}>📋 Мои заявки</Text></TouchableOpacity>
+          <TouchableOpacity style={styles.secondaryBtn} onPress={async () => { try { await refreshData(); Alert.alert('Обновлено', 'Данные загружены'); } catch (e) { handleApiFail(e); } }}><Text style={styles.secondaryBtnText}>🔄 Обновить данные</Text></TouchableOpacity>
           <TouchableOpacity style={styles.dangerBtn} onPress={handleLogout}><Text style={styles.dangerBtnText}>Выйти</Text></TouchableOpacity>
         </ScrollView>
         <SettingsModal />
@@ -217,7 +333,9 @@ export default function App() {
         <View style={styles.tabs}>
           {['users', 'tenants', 'categories'].map(tab => (<TouchableOpacity key={tab} style={[styles.tab, adminTab === tab && styles.tabActive]} onPress={() => setAdminTab(tab)}><Text style={[styles.tabText, adminTab === tab && styles.tabTextActive]}>{tab === 'users' ? 'Пользователи' : tab === 'tenants' ? 'Магазины' : 'Категории'}</Text></TouchableOpacity>))}
         </View>
-        {adminTab === 'users' && (<View>
+        {adminTab === 'users' && (mode === 'api' ? (
+          <View style={styles.infoBox}><Text style={styles.infoText}>В режиме API пользователи создаются оператором на сервере через CLI (команда create-user). Бэкенд не отдаёт список пользователей и не позволяет создавать их из приложения — это осознанное ограничение сервера. Магазины и категории управляются здесь.</Text></View>
+        ) : (<View>
           <Text style={styles.sectionTitle}>Создать пользователя</Text>
           <TextInput style={styles.input} placeholder="Логин" placeholderTextColor="#555" value={newUser.username} onChangeText={(t) => setNewUser({ ...newUser, username: t })} autoCapitalize="none" />
           <TextInput style={styles.input} placeholder="Пароль" placeholderTextColor="#555" secureTextEntry value={newUser.password} onChangeText={(t) => setNewUser({ ...newUser, password: t })} />
@@ -228,21 +346,21 @@ export default function App() {
           <TouchableOpacity style={styles.primaryBtn} onPress={handleCreateUser}><Text style={styles.primaryBtnText}>СОЗДАТЬ ПОЛЬЗОВАТЕЛЯ</Text></TouchableOpacity>
           <Text style={styles.sectionTitle}>Список пользователей</Text>
           {users.map(u => (<View key={u.id} style={styles.card}><View style={styles.cardHeader}><Text style={styles.cardTitle}>{u.displayName}</Text><Text style={styles.roleBadge}>{getRoleName(u.role)}</Text></View><Text style={styles.cardText}>Логин: {u.username}</Text>{u.tenantId && <Text style={styles.cardText}>Магазин: {getTenantName(u.tenantId)}</Text>}{u.username !== 'admin' && (<TouchableOpacity style={styles.deleteBtn} onPress={() => handleDeleteUser(u.id)}><Text style={styles.deleteText}>Удалить</Text></TouchableOpacity>)}</View>))}
-        </View>)}
+        </View>))}
         {adminTab === 'tenants' && (<View>
           <Text style={styles.sectionTitle}>Добавить магазин</Text>
           <TextInput style={styles.input} placeholder="Название" placeholderTextColor="#555" value={newTenant.name} onChangeText={(t) => setNewTenant({ ...newTenant, name: t })} />
           <TextInput style={styles.input} placeholder="Этаж (напр. 1 этаж)" placeholderTextColor="#555" value={newTenant.floor} onChangeText={(t) => setNewTenant({ ...newTenant, floor: t })} />
           <TouchableOpacity style={styles.primaryBtn} onPress={handleCreateTenant}><Text style={styles.primaryBtnText}>ДОБАВИТЬ МАГАЗИН</Text></TouchableOpacity>
           <Text style={styles.sectionTitle}>Список магазинов</Text>
-          {tenants.length === 0 ? <Text style={styles.empty}>Нет магазинов</Text> : tenants.map(t => (<View key={t.id} style={styles.card}><View style={styles.cardHeader}><Text style={styles.cardTitle}>{t.name}</Text><TouchableOpacity style={styles.deleteBtn} onPress={() => handleDeleteTenant(t.id)}><Text style={styles.deleteText}>Удалить</Text></TouchableOpacity></View><Text style={styles.cardText}>Этаж: {t.floor}</Text></View>))}
+          {tenants.length === 0 ? <Text style={styles.empty}>Нет магазинов</Text> : tenants.map(t => (<View key={t.id} style={styles.card}><View style={styles.cardHeader}><Text style={styles.cardTitle}>{t.name}</Text><TouchableOpacity style={styles.deleteBtn} onPress={() => handleDeleteTenant(t.id)}><Text style={styles.deleteText}>{mode === 'api' ? 'Деактивировать' : 'Удалить'}</Text></TouchableOpacity></View><Text style={styles.cardText}>Этаж: {t.floor}</Text></View>))}
         </View>)}
         {adminTab === 'categories' && (<View>
           <Text style={styles.sectionTitle}>Добавить категорию</Text>
           <TextInput style={styles.input} placeholder="Название категории" placeholderTextColor="#555" value={newCategoryName} onChangeText={setNewCategoryName} />
           <TouchableOpacity style={styles.primaryBtn} onPress={handleCreateCategory}><Text style={styles.primaryBtnText}>ДОБАВИТЬ КАТЕГОРИЮ</Text></TouchableOpacity>
           <Text style={styles.sectionTitle}>Список категорий</Text>
-          {categories.length === 0 ? <Text style={styles.empty}>Нет категорий</Text> : categories.map(c => (<View key={c.id} style={styles.card}><View style={styles.cardHeader}><Text style={styles.cardTitle}>{c.name}</Text><TouchableOpacity style={styles.deleteBtn} onPress={() => handleDeleteCategory(c.id)}><Text style={styles.deleteText}>Удалить</Text></TouchableOpacity></View></View>))}
+          {categories.length === 0 ? <Text style={styles.empty}>Нет категорий</Text> : categories.map(c => (<View key={c.id} style={styles.card}><View style={styles.cardHeader}><Text style={styles.cardTitle}>{c.name}</Text><TouchableOpacity style={styles.deleteBtn} onPress={() => handleDeleteCategory(c.id)}><Text style={styles.deleteText}>{mode === 'api' ? 'Деактивировать' : 'Удалить'}</Text></TouchableOpacity></View></View>))}
         </View>)}
       </View></ScrollView>
     );
@@ -252,17 +370,19 @@ export default function App() {
   if (screen === 'create_request') {
     const isTenant = currentUser?.role === 'tenant';
     return (
-      <ScrollView style={styles.container}><View style={styles.content}>
-        <TouchableOpacity onPress={() => setScreen('home')}><Text style={styles.backLink}>← Назад</Text></TouchableOpacity>
-        <Text style={styles.title}>Новая заявка</Text>
-        <Text style={styles.label}>Магазин:</Text>
-        {isTenant ? (<View style={styles.autoFloorBox}><Text style={styles.autoFloorText}>{selectedTenant ? `${selectedTenant.name} (${selectedTenant.floor})` : 'Магазин не назначен'}</Text></View>) : (tenants.length === 0 ? <Text style={styles.empty}>Нет магазинов</Text> : tenants.map(t => (<TouchableOpacity key={t.id} style={[styles.opt, selectedTenant?.id === t.id && styles.optSel]} onPress={() => setSelectedTenant(t)}><Text style={[styles.optText, selectedTenant?.id === t.id && styles.optTextSel]}>{t.name} ({t.floor})</Text></TouchableOpacity>)))}
-        <Text style={styles.label}>Категория:</Text>
-        {categories.length === 0 ? <Text style={styles.empty}>Нет категорий</Text> : categories.map(c => (<TouchableOpacity key={c.id} style={[styles.opt, selectedCategory?.id === c.id && styles.optSel]} onPress={() => setSelectedCategory(c)}><Text style={[styles.optText, selectedCategory?.id === c.id && styles.optTextSel]}>{c.name}</Text></TouchableOpacity>))}
-        <Text style={styles.label}>Комментарий:</Text>
-        <TextInput style={styles.textArea} placeholder="Опишите проблему..." placeholderTextColor="#555" multiline numberOfLines={4} value={comment} onChangeText={setComment} />
-        <TouchableOpacity style={styles.primaryBtn} onPress={handleSubmitRequest} disabled={isSubmitting}>{isSubmitting ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>СОЗДАТЬ ЗАЯВКУ</Text>}</TouchableOpacity>
-      </View></ScrollView>
+      <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+        <ScrollView style={styles.container}><View style={styles.content}>
+          <TouchableOpacity onPress={() => setScreen('home')}><Text style={styles.backLink}>← Назад</Text></TouchableOpacity>
+          <Text style={styles.title}>Новая заявка</Text>
+          <Text style={styles.label}>Магазин:</Text>
+          {isTenant ? (<View style={styles.autoFloorBox}><Text style={styles.autoFloorText}>{selectedTenant ? `${selectedTenant.name} (${selectedTenant.floor})` : 'Магазин не назначен'}</Text></View>) : (tenants.length === 0 ? <Text style={styles.empty}>Нет магазинов</Text> : tenants.map(t => (<TouchableOpacity key={t.id} style={[styles.opt, selectedTenant?.id === t.id && styles.optSel]} onPress={() => setSelectedTenant(t)}><Text style={[styles.optText, selectedTenant?.id === t.id && styles.optTextSel]}>{t.name} ({t.floor})</Text></TouchableOpacity>)))}
+          <Text style={styles.label}>Категория:</Text>
+          {categories.length === 0 ? <Text style={styles.empty}>Нет категорий</Text> : categories.map(c => (<TouchableOpacity key={c.id} style={[styles.opt, selectedCategory?.id === c.id && styles.optSel]} onPress={() => setSelectedCategory(c)}><Text style={[styles.optText, selectedCategory?.id === c.id && styles.optTextSel]}>{c.name}</Text></TouchableOpacity>))}
+          <Text style={styles.label}>Комментарий:</Text>
+          <TextInput style={styles.textArea} placeholder="Опишите проблему..." placeholderTextColor="#555" multiline numberOfLines={4} value={comment} onChangeText={setComment} />
+          <TouchableOpacity style={styles.primaryBtn} onPress={handleSubmitRequest} disabled={isSubmitting}>{isSubmitting ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>СОЗДАТЬ ЗАЯВКУ</Text>}</TouchableOpacity>
+        </View></ScrollView>
+      </KeyboardAvoidingView>
     );
   }
 
@@ -289,19 +409,21 @@ export default function App() {
   // ФОТООТЧЁТ
   if (screen === 'photo_report') {
     return (
-      <ScrollView style={styles.container}><View style={styles.content}>
-        <TouchableOpacity onPress={() => setScreen('master_requests')}><Text style={styles.backLink}>← Назад</Text></TouchableOpacity>
-        <Text style={styles.title}>Фотоотчёт</Text>
-        <Text style={styles.subtitle}>Обязательно минимум 1 фото</Text>
-        <View style={styles.photoActions}>
-          <TouchableOpacity style={styles.photoBtn} onPress={takePhoto}><Text style={styles.photoBtnIcon}>📷</Text><Text style={styles.photoBtnText}>Камера</Text></TouchableOpacity>
-          <TouchableOpacity style={styles.photoBtn} onPress={pickImage}><Text style={styles.photoBtnIcon}>🖼️</Text><Text style={styles.photoBtnText}>Галерея</Text></TouchableOpacity>
-        </View>
-        {selectedPhotos.length > 0 && (<View style={styles.photosGrid}>{selectedPhotos.map((uri, idx) => (<View key={idx} style={styles.photoItem}><Image source={{ uri }} style={styles.photoImage} /><TouchableOpacity style={styles.photoRemove} onPress={() => removePhoto(idx)}><Text style={styles.photoRemoveText}>✕</Text></TouchableOpacity></View>))}</View>)}
-        <Text style={styles.label}>Комментарий к отчёту:</Text>
-        <TextInput style={styles.textArea} placeholder="Опишите выполненную работу..." placeholderTextColor="#555" multiline numberOfLines={3} value={photoReportComment} onChangeText={setPhotoReportComment} />
-        <TouchableOpacity style={styles.successBtn} onPress={handleCompleteWithReport} disabled={selectedPhotos.length === 0}><Text style={styles.successBtnText}>ЗАВЕРШИТЬ РАБОТУ</Text></TouchableOpacity>
-      </View></ScrollView>
+      <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+        <ScrollView style={styles.container}><View style={styles.content}>
+          <TouchableOpacity onPress={() => setScreen('master_requests')}><Text style={styles.backLink}>← Назад</Text></TouchableOpacity>
+          <Text style={styles.title}>Фотоотчёт</Text>
+          <Text style={styles.subtitle}>Обязательно минимум 1 фото</Text>
+          <View style={styles.photoActions}>
+            <TouchableOpacity style={styles.photoBtn} onPress={takePhoto}><Text style={styles.photoBtnIcon}>📷</Text><Text style={styles.photoBtnText}>Камера</Text></TouchableOpacity>
+            <TouchableOpacity style={styles.photoBtn} onPress={pickImage}><Text style={styles.photoBtnIcon}>🖼️</Text><Text style={styles.photoBtnText}>Галерея</Text></TouchableOpacity>
+          </View>
+          {selectedPhotos.length > 0 && (<View style={styles.photosGrid}>{selectedPhotos.map((uri, idx) => (<View key={idx} style={styles.photoItem}><Image source={{ uri }} style={styles.photoImage} /><TouchableOpacity style={styles.photoRemove} onPress={() => removePhoto(idx)}><Text style={styles.photoRemoveText}>✕</Text></TouchableOpacity></View>))}</View>)}
+          <Text style={styles.label}>Комментарий к отчёту:</Text>
+          <TextInput style={styles.textArea} placeholder="Опишите выполненную работу..." placeholderTextColor="#555" multiline numberOfLines={3} value={photoReportComment} onChangeText={setPhotoReportComment} />
+          <TouchableOpacity style={styles.successBtn} onPress={handleCompleteWithReport} disabled={selectedPhotos.length === 0}><Text style={styles.successBtnText}>ЗАВЕРШИТЬ РАБОТУ</Text></TouchableOpacity>
+        </View></ScrollView>
+      </KeyboardAvoidingView>
     );
   }
 
@@ -370,14 +492,17 @@ export default function App() {
           {viewRequest.assignedToName && <Text style={styles.cardText}>Мастер: {viewRequest.assignedToName}</Text>}
           <Text style={styles.cardDate}>Создана: {formatDate(viewRequest.createdAt)}</Text>
           {viewRequest.completedAt && <Text style={styles.cardDate}>Выполнена: {formatDate(viewRequest.completedAt)}</Text>}
-          {viewRequest.photoReport && <Text style={styles.cardComment}>Отчёт: {viewRequest.photoReport}</Text>}
+          {viewRequest.photoReport ? <Text style={styles.cardComment}>Отчёт: {viewRequest.photoReport}</Text> : null}
         </View>
-        {viewRequest.photos && viewRequest.photos.length > 0 ? (
+        {detailPhotosLoading ? (<View style={styles.loadingRow}><ActivityIndicator color="#ff5722" /><Text style={styles.loadingText}>Загрузка фото с сервера...</Text></View>) : detailPhotos.length > 0 ? (
           <View>
-            <Text style={styles.sectionTitle}>Фотоотчёт ({viewRequest.photos.length})</Text>
-            <View style={styles.photosGridFull}>{viewRequest.photos.map((uri, i) => (<Image key={i} source={{ uri }} style={styles.photoFull} />))}</View>
+            <Text style={styles.sectionTitle}>Фотоотчёт ({detailPhotos.length})</Text>
+            <View style={styles.photosGridFull}>{detailPhotos.map((uri, i) => (<Image key={i} source={{ uri }} style={styles.photoFull} />))}</View>
           </View>
         ) : (<Text style={styles.empty}>Фотографий нет</Text>)}
+        {mode === 'api' && currentUser?.role === 'tenant' && viewRequest.status === 'new' && !viewRequest.assignedTo && (
+          <TouchableOpacity style={styles.dangerBtn} onPress={() => handleDeleteRequest(viewRequest.id)}><Text style={styles.dangerBtnText}>Удалить заявку</Text></TouchableOpacity>
+        )}
       </View></ScrollView>
     );
   }
@@ -388,6 +513,7 @@ export default function App() {
 const styles = StyleSheet.create({
   loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#fff' },
   loadingText: { marginTop: 10, color: '#666', fontSize: 16 },
+  loadingRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 20 },
   container: { flex: 1, backgroundColor: '#fff' },
   content: { padding: 20, paddingTop: 70 },
   loginContent: { padding: 20, paddingTop: 90 },
@@ -409,13 +535,15 @@ const styles = StyleSheet.create({
   optTextSel: { color: '#fff', fontWeight: '700' },
   autoFloorBox: { backgroundColor: '#e8f5e9', padding: 14, borderRadius: 10, borderWidth: 1, borderColor: '#2e7d32' },
   autoFloorText: { fontSize: 17, color: '#2e7d32', fontWeight: '700' },
+  infoBox: { backgroundColor: '#fff8e1', padding: 16, borderRadius: 12, borderWidth: 1, borderColor: '#f57c00' },
+  infoText: { fontSize: 15, color: '#5d4037', fontWeight: '600', lineHeight: 22 },
   primaryBtn: { backgroundColor: '#ff5722', padding: 18, borderRadius: 50, alignItems: 'center', marginBottom: 12 },
   primaryBtnText: { color: '#fff', fontSize: 17, fontWeight: '800' },
   successBtn: { backgroundColor: '#2e7d32', padding: 18, borderRadius: 50, alignItems: 'center', marginBottom: 12 },
   successBtnText: { color: '#fff', fontSize: 17, fontWeight: '800' },
   secondaryBtn: { backgroundColor: '#f5f5f5', padding: 18, borderRadius: 50, alignItems: 'center', marginBottom: 12, borderWidth: 1, borderColor: '#e0e0e0' },
   secondaryBtnText: { color: '#1a1a2e', fontSize: 17, fontWeight: '700' },
-  dangerBtn: { backgroundColor: '#fff', padding: 18, borderRadius: 50, alignItems: 'center', borderWidth: 2, borderColor: '#d32f2f' },
+  dangerBtn: { backgroundColor: '#fff', padding: 18, borderRadius: 50, alignItems: 'center', borderWidth: 2, borderColor: '#d32f2f', marginTop: 12 },
   dangerBtnText: { color: '#d32f2f', fontSize: 17, fontWeight: '800' },
   backLink: { color: '#ff5722', fontSize: 17, fontWeight: '700', marginBottom: 15 },
   hint: { textAlign: 'center', color: '#777', marginTop: 20, fontSize: 14, fontWeight: '600' },

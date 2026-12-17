@@ -23,7 +23,15 @@
       }
     },
     "plugins": [
-      "expo-updates"
+      "expo-updates",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ]
     ],
     "updates": {
       "url": "https://u.expo.dev/e82f871e-89f9-4a0d-944e-827e07568cc7"
