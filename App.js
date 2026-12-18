@@ -1,11 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { StyleSheet, View, Text, TouchableOpacity, Alert, ActivityIndicator, ScrollView, TextInput, Image, Switch, Modal, KeyboardAvoidingView, Platform } from 'react-native';
+import { StyleSheet, View, Text, TouchableOpacity, Alert, ActivityIndicator, ScrollView, TextInput, Image, Switch, Modal, KeyboardAvoidingView, Platform, Dimensions } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import api from './api';
 
 const DEFAULT_API_URL = 'https://cdn.ekiwoki.ru/api/v1';
 const LEGACY_API_URL = 'http://192.168.0.102:8000/api/v1';
+// Секретный логин на экране входа: открывает настройки API (шестерёнка скрыта от обычных пользователей).
+const SETTINGS_LOGIN = 'setup';
+const KEY_SETTINGS_UNLOCKED = '@max_settings_unlocked';
 const DEFAULT_ADMIN_PASSWORD = 'admin';
 const KEY_USERS = '@max_users';
 const KEY_TENANTS = '@max_tenants';
@@ -92,8 +95,13 @@ export default function App() {
   const [detailPhotos, setDetailPhotos] = useState([]);
   const [detailPhotosLoading, setDetailPhotosLoading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsUnlocked, setSettingsUnlocked] = useState(false);
   const [tempApiUrl, setTempApiUrl] = useState(DEFAULT_API_URL);
   const [pendingCrid, setPendingCrid] = useState(null);
+  const [viewerPhotos, setViewerPhotos] = useState([]);
+  const [viewerIndex, setViewerIndex] = useState(0);
+  const [viewerUri, setViewerUri] = useState(null);
+  const [viewerLoading, setViewerLoading] = useState(false);
 
   const store = mode === 'api' ? apiStore : local;
 
@@ -112,6 +120,7 @@ export default function App() {
     // Старый домашний сервер заменён публичным — переносим сохранённый адрес автоматически.
     if (savedUrl === LEGACY_API_URL) { savedUrl = DEFAULT_API_URL; await storageSet(KEY_API_URL, savedUrl); }
     setApiUrl(savedUrl); setTempApiUrl(savedUrl);
+    setSettingsUnlocked(await storageGet(KEY_SETTINGS_UNLOCKED, false));
     const m = await storageGet(KEY_MODE, 'local');
     setMode(m);
     if (m === 'api') {
@@ -140,6 +149,14 @@ export default function App() {
   }
 
   async function handleLogin() {
+    // Секретный вход в настройки: логин setup (пароль любой) открывает шестерёнку на этом устройстве.
+    if (loginForm.username.trim().toLowerCase() === SETTINGS_LOGIN) {
+      await storageSet(KEY_SETTINGS_UNLOCKED, true);
+      setSettingsUnlocked(true);
+      setLoginForm({ username: '', password: '' });
+      openSettings();
+      return;
+    }
     if (!loginForm.username || !loginForm.password) { Alert.alert('Ошибка', 'Введите логин и пароль'); return; }
     setIsLoggingIn(true);
     try {
@@ -261,14 +278,22 @@ export default function App() {
   function formatDate(iso) { if (!iso) return ''; return new Date(iso).toLocaleString('ru-RU'); }
   function getRoleName(r) { return { admin: 'Администратор', tenant: 'Арендатор', master: 'Мастер', director: 'Директор' }[r] || r; }
 
-  const Gear = () => (
+  // JSX-переменные, а не компоненты: вложенные компоненты пересоздаются каждый рендер,
+  // из-за чего окно настроек слетало при каждом введённом символе.
+  const gearJsx = settingsUnlocked ? (
     <TouchableOpacity style={styles.gear} onPress={openSettings}>
       <Text style={styles.gearIcon}>⚙️</Text>
     </TouchableOpacity>
-  );
+  ) : null;
 
-  const SettingsModal = () => (
-    <Modal visible={settingsOpen} animationType="slide" transparent={true}>
+  async function hideSettings() {
+    await storageSet(KEY_SETTINGS_UNLOCKED, false);
+    setSettingsUnlocked(false);
+    setSettingsOpen(false);
+  }
+
+  const settingsModalJsx = (
+    <Modal visible={settingsOpen} animationType="slide" transparent={true} onRequestClose={() => setSettingsOpen(false)}>
       <View style={styles.modalOverlay}>
         <View style={styles.modalBox}>
           <Text style={styles.modalTitle}>Настройки API</Text>
@@ -280,7 +305,58 @@ export default function App() {
           </View>
           <TouchableOpacity style={styles.primaryBtn} onPress={saveSettings}><Text style={styles.primaryBtnText}>СОХРАНИТЬ</Text></TouchableOpacity>
           <TouchableOpacity style={styles.secondaryBtn} onPress={() => setSettingsOpen(false)}><Text style={styles.secondaryBtnText}>Закрыть</Text></TouchableOpacity>
+          <TouchableOpacity style={styles.secondaryBtn} onPress={hideSettings}><Text style={styles.secondaryBtnText}>Скрыть настройки с устройства</Text></TouchableOpacity>
         </View>
+      </View>
+    </Modal>
+  );
+
+  // Полноэкранный просмотр фото: тап по миниатюре открывает оригинал с сервера.
+  async function openPhotoViewer(index) {
+    setViewerPhotos(detailPhotos);
+    setViewerIndex(index);
+    setViewerUri(null);
+    const req = viewRequest;
+    if (mode === 'api' && req && req.photos && req.photos.length && typeof req.photos[0] !== 'string') {
+      setViewerLoading(true);
+      try {
+        const p = req.photos[index];
+        setViewerUri(await api.fetchPhotoDataUri(p.fileUrl || p.thumbnailUrl, true));
+      } catch (e) { handleApiFail(e); }
+      finally { setViewerLoading(false); }
+    } else {
+      setViewerUri(detailPhotos[index]);
+    }
+  }
+  function viewerStep(d) {
+    const n = viewerPhotos.length;
+    if (!n) return;
+    openPhotoViewer((viewerIndex + d + n) % n);
+  }
+  const screenW = Dimensions.get('window').width;
+  const screenH = Dimensions.get('window').height;
+  const photoViewerJsx = (
+    <Modal visible={viewerPhotos.length > 0} animationType="fade" transparent={true} onRequestClose={() => setViewerPhotos([])}>
+      <View style={styles.viewerOverlay}>
+        <View style={styles.viewerTopBar}>
+          <Text style={styles.viewerCounter}>{viewerIndex + 1} / {viewerPhotos.length}</Text>
+          <TouchableOpacity style={styles.viewerClose} onPress={() => setViewerPhotos([])}><Text style={styles.viewerCloseText}>✕ Закрыть</Text></TouchableOpacity>
+        </View>
+        {viewerLoading ? (
+          <View style={styles.viewerCenter}><ActivityIndicator size="large" color="#fff" /><Text style={styles.viewerLoadingText}>Загрузка оригинала...</Text></View>
+        ) : viewerUri ? (
+          <ScrollView style={{ width: screenW }} contentContainerStyle={styles.viewerScroll} minimumZoomScale={1} maximumZoomScale={5} centerContent={true}>
+            <Image source={{ uri: viewerUri }} style={{ width: screenW, height: screenH * 0.75 }} resizeMode="contain" />
+          </ScrollView>
+        ) : (
+          <View style={styles.viewerCenter}><Text style={styles.viewerLoadingText}>Не удалось загрузить фото</Text></View>
+        )}
+        {viewerPhotos.length > 1 && (
+          <View style={styles.viewerNav}>
+            <TouchableOpacity style={styles.viewerNavBtn} onPress={() => viewerStep(-1)}><Text style={styles.viewerNavText}>← Пред.</Text></TouchableOpacity>
+            <TouchableOpacity style={styles.viewerNavBtn} onPress={() => viewerStep(1)}><Text style={styles.viewerNavText}>След. →</Text></TouchableOpacity>
+          </View>
+        )}
       </View>
     </Modal>
   );
@@ -291,7 +367,7 @@ export default function App() {
   if (screen === 'login') {
     return (
       <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-        <Gear />
+        {gearJsx}
         <ScrollView style={styles.container} contentContainerStyle={styles.loginContent}>
           <Text style={styles.logo}>МАКСИМУМ</Text>
           <Text style={styles.subtitle}>Операции</Text>
@@ -301,7 +377,7 @@ export default function App() {
           <Text style={styles.hint}>{mode === 'local' ? `Первый вход: admin / ${DEFAULT_ADMIN_PASSWORD}` : 'Логин и пароль выдаёт администратор'}</Text>
           <Text style={styles.modeTag}>Режим: {mode === 'local' ? 'Локальный' : 'API'}</Text>
         </ScrollView>
-        <SettingsModal />
+        {settingsModalJsx}
       </KeyboardAvoidingView>
     );
   }
@@ -311,7 +387,7 @@ export default function App() {
     const canCreate = mode === 'api' ? currentUser?.role === 'tenant' : (currentUser?.role === 'tenant' || currentUser?.role === 'admin' || currentUser?.role === 'director');
     return (
       <View style={styles.container}>
-        <Gear />
+        {gearJsx}
         <ScrollView style={styles.container} contentContainerStyle={styles.content}>
           <Text style={styles.welcome}>Привет, {currentUser?.displayName}!</Text>
           <Text style={styles.role}>Роль: {getRoleName(currentUser?.role)}{mode === 'api' ? ' · сервер' : ' · локально'}</Text>
@@ -323,7 +399,7 @@ export default function App() {
           <TouchableOpacity style={styles.secondaryBtn} onPress={async () => { try { await refreshData(); Alert.alert('Обновлено', 'Данные загружены'); } catch (e) { handleApiFail(e); } }}><Text style={styles.secondaryBtnText}>🔄 Обновить данные</Text></TouchableOpacity>
           <TouchableOpacity style={styles.dangerBtn} onPress={handleLogout}><Text style={styles.dangerBtnText}>Выйти</Text></TouchableOpacity>
         </ScrollView>
-        <SettingsModal />
+        {settingsModalJsx}
       </View>
     );
   }
@@ -499,13 +575,14 @@ export default function App() {
         </View>
         {detailPhotosLoading ? (<View style={styles.loadingRow}><ActivityIndicator color="#ff5722" /><Text style={styles.loadingText}>Загрузка фото с сервера...</Text></View>) : detailPhotos.length > 0 ? (
           <View>
-            <Text style={styles.sectionTitle}>Фотоотчёт ({detailPhotos.length})</Text>
-            <View style={styles.photosGridFull}>{detailPhotos.map((uri, i) => (<Image key={i} source={{ uri }} style={styles.photoFull} />))}</View>
+            <Text style={styles.sectionTitle}>Фотоотчёт ({detailPhotos.length}) — нажмите для просмотра</Text>
+            <View style={styles.photosGridFull}>{detailPhotos.map((uri, i) => (<TouchableOpacity key={i} onPress={() => openPhotoViewer(i)} activeOpacity={0.7}><Image source={{ uri }} style={styles.photoFull} /></TouchableOpacity>))}</View>
           </View>
         ) : (<Text style={styles.empty}>Фотографий нет</Text>)}
         {mode === 'api' && currentUser?.role === 'tenant' && viewRequest.status === 'new' && !viewRequest.assignedTo && (
           <TouchableOpacity style={styles.dangerBtn} onPress={() => handleDeleteRequest(viewRequest.id)}><Text style={styles.dangerBtnText}>Удалить заявку</Text></TouchableOpacity>
         )}
+        {photoViewerJsx}
       </View></ScrollView>
     );
   }
@@ -588,6 +665,17 @@ const styles = StyleSheet.create({
   photoFull: { width: 160, height: 160, borderRadius: 10 },
   photoRemove: { position: 'absolute', top: 5, right: 5, backgroundColor: '#d32f2f', width: 26, height: 26, borderRadius: 13, alignItems: 'center', justifyContent: 'center' },
   photoRemoveText: { color: '#fff', fontSize: 15, fontWeight: '800' },
+  viewerOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.95)' },
+  viewerTopBar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingTop: 45, paddingHorizontal: 20, paddingBottom: 10 },
+  viewerCounter: { color: '#fff', fontSize: 17, fontWeight: '800' },
+  viewerClose: { padding: 10 },
+  viewerCloseText: { color: '#fff', fontSize: 17, fontWeight: '800' },
+  viewerCenter: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  viewerLoadingText: { color: '#ccc', marginTop: 12, fontSize: 15, fontWeight: '600' },
+  viewerScroll: { flexGrow: 1, justifyContent: 'center' },
+  viewerNav: { flexDirection: 'row', justifyContent: 'space-between', padding: 20, paddingBottom: 40 },
+  viewerNavBtn: { backgroundColor: 'rgba(255,255,255,0.15)', paddingVertical: 14, paddingHorizontal: 24, borderRadius: 30 },
+  viewerNavText: { color: '#fff', fontSize: 16, fontWeight: '800' },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', padding: 20 },
   modalBox: { backgroundColor: '#fff', borderRadius: 16, padding: 20 },
   modalTitle: { fontSize: 22, fontWeight: '800', color: '#1a1a2e', marginBottom: 15 },
