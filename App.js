@@ -4,7 +4,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import api from './api';
 
-const DEFAULT_API_URL = 'http://192.168.0.102:8000/api/v1';
+const DEFAULT_API_URL = 'https://cdn.ekiwoki.ru/api/v1';
+const LEGACY_API_URL = 'http://192.168.0.102:8000/api/v1';
 const DEFAULT_ADMIN_PASSWORD = 'admin';
 const KEY_USERS = '@max_users';
 const KEY_TENANTS = '@max_tenants';
@@ -49,12 +50,12 @@ const local = {
 // ---------- режим API (настоящий сервер) ----------
 const apiStore = {
   login: (u, p) => api.login(u, p),
-  getUsers: async () => [],
+  // /users доступен только админу; для остальных ролей список не нужен — молча пусто.
+  getUsers: async () => { const u = api.getCurrentUser(); return u && u.role === 'admin' ? api.getUsers() : []; },
   getTenants: () => api.getTenants(),
   getCategories: () => api.getCategories(),
   getRequests: async () => (await api.getRequests({ limit: 100 })).items.map(api.toUiRequest),
-  createUser: async () => api.usersUnsupported(),
-  deleteUser: async () => api.usersUnsupported(),
+  createUser: (d) => api.createUser(d),
   createTenant: (d) => api.createTenant(d.name, d.floor),
   deleteTenant: (id) => api.setTenantActive(id, false),
   createCategory: (name) => api.createCategory(name),
@@ -107,7 +108,9 @@ export default function App() {
 
   async function init() {
     await initializeApp();
-    const savedUrl = await storageGet(KEY_API_URL, DEFAULT_API_URL);
+    let savedUrl = await storageGet(KEY_API_URL, DEFAULT_API_URL);
+    // Старый домашний сервер заменён публичным — переносим сохранённый адрес автоматически.
+    if (savedUrl === LEGACY_API_URL) { savedUrl = DEFAULT_API_URL; await storageSet(KEY_API_URL, savedUrl); }
     setApiUrl(savedUrl); setTempApiUrl(savedUrl);
     const m = await storageGet(KEY_MODE, 'local');
     setMode(m);
@@ -175,7 +178,7 @@ export default function App() {
         } catch (e) { await api.clearSession(); }
       }
       setCurrentUser(null); setScreen('login');
-      Alert.alert('Режим API', 'Войдите логином и паролем с сервера (файл credentials.txt на ноутбуке)');
+      Alert.alert('Режим API', 'Войдите логином и паролем, которые выдал администратор');
     } else {
       try { await api.logout(); } catch (e) { /* ignore */ }
       const savedUser = await storageGet(KEY_CURRENT_USER, null);
@@ -192,8 +195,9 @@ export default function App() {
 
   async function handleCreateUser() {
     if (!newUser.username || !newUser.password || !newUser.displayName) { Alert.alert('Ошибка', 'Заполните все поля'); return; }
+    if (mode === 'api' && newUser.password.length < 12) { Alert.alert('Ошибка', 'Пароль на сервере — минимум 12 символов'); return; }
     if (newUser.role === 'tenant' && !newUser.tenantId) { Alert.alert('Ошибка', 'Выберите магазин'); return; }
-    try { await local.createUser(newUser); Alert.alert('Успех', `Пользователь "${newUser.username}" создан`); setNewUser({ username: '', password: '', displayName: '', role: 'tenant', tenantId: '' }); await refreshData(); } catch (e) { Alert.alert('Ошибка', e.message); }
+    try { await store.createUser(newUser); Alert.alert('Успех', `Пользователь "${newUser.username}" создан`); setNewUser({ username: '', password: '', displayName: '', role: 'tenant', tenantId: '' }); await refreshData(); } catch (e) { handleApiFail(e); }
   }
   async function handleDeleteUser(id) { Alert.alert('Удалить?', 'Нельзя отменить', [{ text: 'Отмена', style: 'cancel' }, { text: 'Удалить', style: 'destructive', onPress: async () => { await local.deleteUser(id); await refreshData(); } }]); }
   async function handleCreateTenant() {
@@ -269,7 +273,7 @@ export default function App() {
         <View style={styles.modalBox}>
           <Text style={styles.modalTitle}>Настройки API</Text>
           <Text style={styles.modalLabel}>Адрес сервера:</Text>
-          <TextInput style={styles.modalInput} value={tempApiUrl} onChangeText={setTempApiUrl} autoCapitalize="none" autoCorrect={false} placeholder="http://192.168.0.102:8000/api/v1" />
+          <TextInput style={styles.modalInput} value={tempApiUrl} onChangeText={setTempApiUrl} autoCapitalize="none" autoCorrect={false} placeholder="https://cdn.ekiwoki.ru/api/v1" />
           <View style={styles.modeRow}>
             <Text style={styles.modeLabel}>Режим: {mode === 'local' ? 'Локальный (без сервера)' : 'API (сервер)'}</Text>
             <Switch value={mode === 'api'} onValueChange={toggleMode} />
@@ -294,7 +298,7 @@ export default function App() {
           <TextInput style={styles.input} placeholder="Логин" placeholderTextColor="#555" value={loginForm.username} onChangeText={(t) => setLoginForm({ ...loginForm, username: t })} autoCapitalize="none" />
           <TextInput style={styles.input} placeholder="Пароль" placeholderTextColor="#555" secureTextEntry value={loginForm.password} onChangeText={(t) => setLoginForm({ ...loginForm, password: t })} />
           <TouchableOpacity style={styles.primaryBtn} onPress={handleLogin} disabled={isLoggingIn}>{isLoggingIn ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>ВОЙТИ</Text>}</TouchableOpacity>
-          <Text style={styles.hint}>{mode === 'local' ? `Первый вход: admin / ${DEFAULT_ADMIN_PASSWORD}` : 'Логины и пароли — в credentials.txt на сервере'}</Text>
+          <Text style={styles.hint}>{mode === 'local' ? `Первый вход: admin / ${DEFAULT_ADMIN_PASSWORD}` : 'Логин и пароль выдаёт администратор'}</Text>
           <Text style={styles.modeTag}>Режим: {mode === 'local' ? 'Локальный' : 'API'}</Text>
         </ScrollView>
         <SettingsModal />
@@ -333,20 +337,19 @@ export default function App() {
         <View style={styles.tabs}>
           {['users', 'tenants', 'categories'].map(tab => (<TouchableOpacity key={tab} style={[styles.tab, adminTab === tab && styles.tabActive]} onPress={() => setAdminTab(tab)}><Text style={[styles.tabText, adminTab === tab && styles.tabTextActive]}>{tab === 'users' ? 'Пользователи' : tab === 'tenants' ? 'Магазины' : 'Категории'}</Text></TouchableOpacity>))}
         </View>
-        {adminTab === 'users' && (mode === 'api' ? (
-          <View style={styles.infoBox}><Text style={styles.infoText}>В режиме API пользователи создаются оператором на сервере через CLI (команда create-user). Бэкенд не отдаёт список пользователей и не позволяет создавать их из приложения — это осознанное ограничение сервера. Магазины и категории управляются здесь.</Text></View>
-        ) : (<View>
+        {adminTab === 'users' && (<View>
+          {mode === 'api' && (<View style={styles.infoBox}><Text style={styles.infoText}>Пароль — от 12 символов. Для арендатора сначала создайте магазин (вкладка «Магазины»), затем выберите его здесь. Администраторов создаёт оператор сервера.</Text></View>)}
           <Text style={styles.sectionTitle}>Создать пользователя</Text>
           <TextInput style={styles.input} placeholder="Логин" placeholderTextColor="#555" value={newUser.username} onChangeText={(t) => setNewUser({ ...newUser, username: t })} autoCapitalize="none" />
-          <TextInput style={styles.input} placeholder="Пароль" placeholderTextColor="#555" secureTextEntry value={newUser.password} onChangeText={(t) => setNewUser({ ...newUser, password: t })} />
+          <TextInput style={styles.input} placeholder={mode === 'api' ? 'Пароль (минимум 12 символов)' : 'Пароль'} placeholderTextColor="#555" secureTextEntry value={newUser.password} onChangeText={(t) => setNewUser({ ...newUser, password: t })} />
           <TextInput style={styles.input} placeholder="Имя" placeholderTextColor="#555" value={newUser.displayName} onChangeText={(t) => setNewUser({ ...newUser, displayName: t })} />
           <Text style={styles.label}>Роль:</Text>
-          <View style={styles.options}>{['tenant', 'master', 'director', 'admin'].map(r => (<TouchableOpacity key={r} style={[styles.opt, newUser.role === r && styles.optSel]} onPress={() => setNewUser({ ...newUser, role: r })}><Text style={[styles.optText, newUser.role === r && styles.optTextSel]}>{getRoleName(r)}</Text></TouchableOpacity>))}</View>
+          <View style={styles.options}>{(mode === 'api' ? ['tenant', 'master', 'director'] : ['tenant', 'master', 'director', 'admin']).map(r => (<TouchableOpacity key={r} style={[styles.opt, newUser.role === r && styles.optSel]} onPress={() => setNewUser({ ...newUser, role: r })}><Text style={[styles.optText, newUser.role === r && styles.optTextSel]}>{getRoleName(r)}</Text></TouchableOpacity>))}</View>
           {newUser.role === 'tenant' && (<View><Text style={styles.label}>Магазин:</Text>{tenants.length === 0 ? <Text style={styles.empty}>Сначала создайте магазины</Text> : tenants.map(t => (<TouchableOpacity key={t.id} style={[styles.opt, newUser.tenantId === t.id && styles.optSel]} onPress={() => setNewUser({ ...newUser, tenantId: t.id })}><Text style={[styles.optText, newUser.tenantId === t.id && styles.optTextSel]}>{t.name} ({t.floor})</Text></TouchableOpacity>))}</View>)}
           <TouchableOpacity style={styles.primaryBtn} onPress={handleCreateUser}><Text style={styles.primaryBtnText}>СОЗДАТЬ ПОЛЬЗОВАТЕЛЯ</Text></TouchableOpacity>
           <Text style={styles.sectionTitle}>Список пользователей</Text>
-          {users.map(u => (<View key={u.id} style={styles.card}><View style={styles.cardHeader}><Text style={styles.cardTitle}>{u.displayName}</Text><Text style={styles.roleBadge}>{getRoleName(u.role)}</Text></View><Text style={styles.cardText}>Логин: {u.username}</Text>{u.tenantId && <Text style={styles.cardText}>Магазин: {getTenantName(u.tenantId)}</Text>}{u.username !== 'admin' && (<TouchableOpacity style={styles.deleteBtn} onPress={() => handleDeleteUser(u.id)}><Text style={styles.deleteText}>Удалить</Text></TouchableOpacity>)}</View>))}
-        </View>))}
+          {users.length === 0 ? <Text style={styles.empty}>Нет пользователей</Text> : users.map(u => (<View key={u.id} style={styles.card}><View style={styles.cardHeader}><Text style={styles.cardTitle}>{u.displayName}</Text><Text style={styles.roleBadge}>{getRoleName(u.role)}</Text></View><Text style={styles.cardText}>Логин: {u.username}</Text>{u.tenantId && <Text style={styles.cardText}>Магазин: {getTenantName(u.tenantId)}</Text>}{mode === 'local' && u.username !== 'admin' && (<TouchableOpacity style={styles.deleteBtn} onPress={() => handleDeleteUser(u.id)}><Text style={styles.deleteText}>Удалить</Text></TouchableOpacity>)}</View>))}
+        </View>)}
         {adminTab === 'tenants' && (<View>
           <Text style={styles.sectionTitle}>Добавить магазин</Text>
           <TextInput style={styles.input} placeholder="Название" placeholderTextColor="#555" value={newTenant.name} onChangeText={(t) => setNewTenant({ ...newTenant, name: t })} />

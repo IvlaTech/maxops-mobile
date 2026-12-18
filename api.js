@@ -254,15 +254,16 @@ export function toUiRequest(r) {
   return { ...r, photos: r.photoReports || [], photoReport: (r.events || []).filter((e) => e.eventType === 'request.completed').map((e) => (e.details && e.details.comment) || '').filter(Boolean).join('\n') };
 }
 
-// В режиме API пользователей создаёт оператор через CLI сервера — REST-эндпоинта нет.
-export function usersUnsupported() {
-  throw new ApiError('UNSUPPORTED', 'В режиме API пользователи создаются на сервере через CLI (см. credentials.txt / README).');
-}
+// ---------- пользователи (только admin; контракт api.md) ----------
+export const getUsers = () => request('GET', '/users').then((d) => d.items || []);
+
+export const createUser = ({ username, password, displayName, role, tenantId }) =>
+  request('POST', '/users', { body: { username, password, displayName, role, tenantId: tenantId || null } });
 
 export default {
   ApiError, configure, loadSavedSession, getBaseUrl, getCurrentUser, hasSession, clearSession,
   login, logout, me,
   getTenants, createTenant, setTenantActive, getCategories, createCategory, setCategoryActive,
   getRequests, getRequest, createRequest, assignRequest, addPhotos, completeRequest, reopenRequest, deleteRequest,
-  getSummary, syncChanges, fetchPhotoDataUri, uuid, toUiRequest, usersUnsupported,
+  getSummary, syncChanges, fetchPhotoDataUri, uuid, toUiRequest, getUsers, createUser,
 };
