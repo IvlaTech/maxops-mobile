@@ -6,6 +6,7 @@ const KEY_URL = '@max_api_url_v1';
 const KEY_TOKENS = '@max_api_tokens_v1';
 const KEY_USER = '@max_api_user_v1';
 const TIMEOUT_MS = 25000;
+const UPLOAD_TIMEOUT_MS = 120000;
 
 let baseUrl = null;
 let tokens = null;
@@ -113,12 +114,19 @@ async function request(method, path, opts = {}) {
     init.body = JSON.stringify(body);
   }
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), TIMEOUT_MS) : null;
+  // Загрузка фото (multipart) может идти дольше обычного запроса — даём ей 120 секунд.
+  const timeoutMs = formData ? UPLOAD_TIMEOUT_MS : TIMEOUT_MS;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   if (controller) init.signal = controller.signal;
   let res;
   try {
     res = await fetch(baseUrl + path, init);
   } catch (e) {
+    if (e && e.name === 'AbortError') {
+      throw new ApiError('TIMEOUT', formData
+        ? 'Фото загружается слишком долго. Проверьте сеть и повторите.'
+        : 'Сервер слишком долго не отвечает. Проверьте сеть и повторите.', 0);
+    }
     throw new ApiError('NETWORK', 'Нет связи с сервером. Проверьте Wi-Fi и адрес в настройках ⚙️', 0);
   } finally {
     if (timer) clearTimeout(timer);

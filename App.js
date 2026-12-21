@@ -175,7 +175,9 @@ export default function App() {
 
   function openSettings() { setTempApiUrl(apiUrl); setSettingsOpen(true); }
   async function saveSettings() {
-    let n = tempApiUrl.trim().replace(/\/+$/, ''); if (n && !n.endsWith('/api/v1')) n += '/api/v1';
+    let n = tempApiUrl.trim().replace(/\/+$/, '');
+    if (n && !/^https?:\/\//i.test(n)) { Alert.alert('Ошибка', 'Адрес должен начинаться с http:// или https://'); return; }
+    if (n && !n.endsWith('/api/v1')) n += '/api/v1';
     await storageSet(KEY_API_URL, n); setApiUrl(n);
     if (mode === 'api') await api.configure(n);
     setSettingsOpen(false); Alert.alert('Сохранено', 'Настройки API обновлены');
