@@ -2,10 +2,10 @@
 // Версия 1. Контракт: BACKEND_MAP.md. Работает в React Native (Expo) и в Node 20+ (тесты).
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-// Нативная загрузка фото с диска: обходит баг multipart в fetch на Android (RN 0.88).
-// В Node-тестах модуля нет — остаётся запасной путь через fetch.
-let FileSystem = null;
-try { FileSystem = require('expo-file-system'); } catch (e) { FileSystem = null; }
+// Нативная multipart-загрузка фото (react-native-blob-util): обходит баг fetch на Android (RN 0.88),
+// шлёт все файлы в одном запросе через собственный сетевой слой. В Node-тестах модуля нет — запасной fetch.
+let BlobUtil = null;
+try { BlobUtil = require('react-native-blob-util').default; } catch (e) { BlobUtil = null; }
 
 const KEY_URL = '@max_api_url_v1';
 const KEY_TOKENS = '@max_api_tokens_v1';
@@ -219,41 +219,49 @@ export function buildFilesFormData(files, extra = {}) {
   return fd;
 }
 
-// Поштучная нативная загрузка фото (маршрут /photos, поток с диска).
-async function uploadPhotoNative(id, f) {
-  const url = baseUrl + '/requests/' + id + '/photos';
-  const doUpload = () => FileSystem.uploadAsync(url, f.uri, {
-    fieldName: 'files',
-    mimeType: f.type || 'image/jpeg',
-    uploadType: FileSystem.FileSystemUploadType.MULTIPART,
-    sessionType: FileSystem.FileSystemSessionType.FOREGROUND,
-    headers: tokens && tokens.accessToken ? { Authorization: 'Bearer ' + tokens.accessToken } : {},
-  });
+// Нативная multipart-загрузка всех фото в одном запросе (поток с диска, мимо fetch RN).
+async function uploadMultipartNative(path, files, extra = {}) {
+  const url = baseUrl + path;
+  const parts = (files || []).map((f, i) => ({
+    name: 'files',
+    filename: f.name || ('photo' + (i + 1) + '.jpg'),
+    type: f.type || 'image/jpeg',
+    data: BlobUtil.wrap(String(f.uri).replace(/^file:\/\//, '')),
+  }));
+  Object.entries(extra).forEach(([k, v]) => { if (v !== undefined && v !== null) parts.push({ name: k, data: String(v) }); });
+  const doUpload = () => BlobUtil.config({ timeout: UPLOAD_TIMEOUT_MS }).fetch(
+    'POST', url,
+    {
+      Authorization: 'Bearer ' + (tokens ? tokens.accessToken : ''),
+      'Content-Type': 'multipart/form-data',
+    },
+    parts,
+  );
   let res = await doUpload();
-  if (res.status === 401 && tokens && tokens.refreshToken && (await tryRefresh())) res = await doUpload();
+  let status = res.info().status;
+  if (status === 401 && tokens && tokens.refreshToken && (await tryRefresh())) {
+    res = await doUpload();
+    status = res.info().status;
+  }
   let data = null;
-  try { data = JSON.parse(res.body); } catch (e) { /* не JSON */ }
-  if (res.status < 200 || res.status >= 300) {
-    const msg = (data && data.error && data.error.message) || (data && data.detail) || ('Ошибка сервера (' + res.status + ')');
-    throw new ApiError('HTTP_' + res.status, typeof msg === 'string' ? msg : JSON.stringify(msg), res.status);
+  try { data = JSON.parse(res.text()); } catch (e) { /* не JSON */ }
+  if (status < 200 || status >= 300) {
+    const msg = (data && data.error && data.error.message) || (data && data.detail) || ('Ошибка сервера (' + status + ')');
+    throw new ApiError('HTTP_' + status, typeof msg === 'string' ? msg : JSON.stringify(msg), status);
   }
   return data;
 }
 
 export async function addPhotos(id, files) {
-  if (FileSystem && (files || []).length && files.every(f => f.uri)) {
-    let last = null;
-    for (const f of files) last = await uploadPhotoNative(id, f);
-    return last;
+  if (BlobUtil && (files || []).length && files.every(f => f.uri)) {
+    return uploadMultipartNative('/requests/' + id + '/photos', files);
   }
   return request('POST', '/requests/' + id + '/photos', { formData: buildFilesFormData(files) });
 }
 
 export async function completeRequest(id, files, comment) {
-  if (FileSystem && (files || []).length && files.every(f => f.uri)) {
-    // Фото грузятся нативно по одному, затем заявка завершается текстовым запросом.
-    for (const f of files) await uploadPhotoNative(id, f);
-    return request('POST', '/requests/' + id + '/photo-reports', { urlEncoded: { comment: comment || '' } });
+  if (BlobUtil && (files || []).length && files.every(f => f.uri)) {
+    return uploadMultipartNative('/requests/' + id + '/photo-reports', files, { comment: comment || '' });
   }
   return request('POST', '/requests/' + id + '/photo-reports', { formData: buildFilesFormData(files, { comment }) });
 }
