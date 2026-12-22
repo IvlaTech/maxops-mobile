@@ -2,6 +2,11 @@
 // Версия 1. Контракт: BACKEND_MAP.md. Работает в React Native (Expo) и в Node 20+ (тесты).
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+// Нативная загрузка фото с диска: обходит баг multipart в fetch на Android (RN 0.88).
+// В Node-тестах модуля нет — остаётся запасной путь через fetch.
+let FileSystem = null;
+try { FileSystem = require('expo-file-system'); } catch (e) { FileSystem = null; }
+
 const KEY_URL = '@max_api_url_v1';
 const KEY_TOKENS = '@max_api_tokens_v1';
 const KEY_USER = '@max_api_user_v1';
@@ -102,13 +107,16 @@ async function parseError(res) {
 }
 
 async function request(method, path, opts = {}) {
-  const { body, headers = {}, formData, auth = true, allowRefresh = true } = opts;
+  const { body, headers = {}, formData, urlEncoded, auth = true, allowRefresh = true } = opts;
   if (!baseUrl) throw new ApiError('NO_URL', 'Адрес сервера не настроен (шестерёнка ⚙️)');
   const h = { ...headers };
   if (auth && tokens && tokens.accessToken) h.Authorization = 'Bearer ' + tokens.accessToken;
   const init = { method, headers: h };
   if (formData) {
     init.body = formData; // Content-Type выставит fetch сам (multipart boundary)
+  } else if (urlEncoded) {
+    h['Content-Type'] = 'application/x-www-form-urlencoded';
+    init.body = Object.entries(urlEncoded).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(String(v))).join('&');
   } else if (body !== undefined) {
     h['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -211,11 +219,44 @@ export function buildFilesFormData(files, extra = {}) {
   return fd;
 }
 
-export const addPhotos = (id, files) =>
-  request('POST', '/requests/' + id + '/photos', { formData: buildFilesFormData(files) });
+// Поштучная нативная загрузка фото (маршрут /photos, поток с диска).
+async function uploadPhotoNative(id, f) {
+  const url = baseUrl + '/requests/' + id + '/photos';
+  const doUpload = () => FileSystem.uploadAsync(url, f.uri, {
+    fieldName: 'files',
+    mimeType: f.type || 'image/jpeg',
+    uploadType: FileSystem.FileSystemUploadType.MULTIPART,
+    sessionType: FileSystem.FileSystemSessionType.FOREGROUND,
+    headers: tokens && tokens.accessToken ? { Authorization: 'Bearer ' + tokens.accessToken } : {},
+  });
+  let res = await doUpload();
+  if (res.status === 401 && tokens && tokens.refreshToken && (await tryRefresh())) res = await doUpload();
+  let data = null;
+  try { data = JSON.parse(res.body); } catch (e) { /* не JSON */ }
+  if (res.status < 200 || res.status >= 300) {
+    const msg = (data && data.error && data.error.message) || (data && data.detail) || ('Ошибка сервера (' + res.status + ')');
+    throw new ApiError('HTTP_' + res.status, typeof msg === 'string' ? msg : JSON.stringify(msg), res.status);
+  }
+  return data;
+}
 
-export const completeRequest = (id, files, comment) =>
-  request('POST', '/requests/' + id + '/photo-reports', { formData: buildFilesFormData(files, { comment }) });
+export async function addPhotos(id, files) {
+  if (FileSystem && (files || []).length && files.every(f => f.uri)) {
+    let last = null;
+    for (const f of files) last = await uploadPhotoNative(id, f);
+    return last;
+  }
+  return request('POST', '/requests/' + id + '/photos', { formData: buildFilesFormData(files) });
+}
+
+export async function completeRequest(id, files, comment) {
+  if (FileSystem && (files || []).length && files.every(f => f.uri)) {
+    // Фото грузятся нативно по одному, затем заявка завершается текстовым запросом.
+    for (const f of files) await uploadPhotoNative(id, f);
+    return request('POST', '/requests/' + id + '/photo-reports', { urlEncoded: { comment: comment || '' } });
+  }
+  return request('POST', '/requests/' + id + '/photo-reports', { formData: buildFilesFormData(files, { comment }) });
+}
 
 export const reopenRequest = (id, comment) =>
   request('POST', '/requests/' + id + '/reopen', { body: { comment } });
