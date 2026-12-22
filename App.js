@@ -323,7 +323,7 @@ export default function App() {
       setViewerLoading(true);
       try {
         const p = req.photos[index];
-        setViewerUri(await api.fetchPhotoDataUri(p.fileUrl || p.thumbnailUrl, true));
+        setViewerUri(await api.fetchPhotoDataUri(p.fileUrl || p.thumbnailUrl, false));
       } catch (e) { handleApiFail(e); }
       finally { setViewerLoading(false); }
     } else {
